@@ -131,33 +131,13 @@ final class AppState: ObservableObject {
             return
         }
         actionBusy = true
-        let s = settings
         log.log("Старт: проверка туннеля")
-        TunnelManager.check(localPort: s.localPort) { [weak self] ok, _ in
+        ensureTunnel(settings: settings) { [weak self] result in
             guard let self else { return }
-            if ok {
-                self.tunnelUp = true
+            if result.working && !result.started {
                 self.log.log("Туннель уже работает")
-                self.actionBusy = false
-                return
             }
-            self.log.log("Туннель не работает, запуск: ssh -D \(s.localPort) -p \(s.sshPort) \(s.server)")
-            TunnelManager.start(settings: s) { ok, output in
-                if !ok {
-                    self.log.log("ОШИБКА: запуск туннеля не удался\(output.isEmpty ? "" : ": \(output)")")
-                    self.actionBusy = false
-                    return
-                }
-                self.log.log("Команда запуска выполнена, проверка туннеля")
-                TunnelManager.check(localPort: s.localPort) { working, output in
-                    self.tunnelUp = working
-                    self.log.log(working ? "Туннель работает" : "Туннель не работает\(output.isEmpty ? "" : ": \(output)")")
-                    if working {
-                        self.ensureMonitor()
-                    }
-                    self.actionBusy = false
-                }
-            }
+            self.actionBusy = false
         }
     }
 
@@ -250,7 +230,7 @@ final class AppState: ObservableObject {
     }
 
     private func launchTelegram() {
-        launchWithTunnel(appName: "Telegram") { _ in
+        launchWithTunnel(appName: "Telegram", requiresTelegram: true) { _ in
             self.log.log("Запуск Telegram")
             TunnelManager.openTelegram()
         }
@@ -331,38 +311,120 @@ final class AppState: ObservableObject {
         }
     }
 
-    private func launchWithTunnel(appName: String, launch: @escaping (Settings) -> Void) {
-        let s = settings
-        log.log("Проверка туннеля перед запуском \(appName)")
-        TunnelManager.check(localPort: s.localPort) { [weak self] ok, _ in
+    private struct TunnelSetupResult {
+        let working: Bool
+        let started: Bool
+        let detail: String
+    }
+
+    private func ensureTunnel(settings s: Settings,
+                              completion: @escaping (TunnelSetupResult) -> Void) {
+        TunnelManager.check(localPort: s.localPort) { [weak self] ok, output in
             guard let self else { return }
-            self.tunnelUp = ok
             if ok {
-                launch(s)
-                self.ensureMonitor()
-                self.actionBusy = false
+                let tunnels = TunnelManager.runningTunnels(localPort: s.localPort)
+                if let wrong = tunnels.first(where: { !$0.matches(settings: s) }) {
+                    self.tunnelUp = false
+                    self.log.log("Туннель работает через \(wrong.target), переключаю на \(s.server)")
+                    self.startTunnel(settings: s, completion: completion)
+                } else {
+                    self.tunnelUp = true
+                    self.ensureMonitor()
+                    completion(TunnelSetupResult(working: true, started: false, detail: output))
+                }
                 return
             }
-            self.log.log("Туннель не работает, запуск: ssh -D \(s.localPort) -p \(s.sshPort) \(s.server)")
-            TunnelManager.start(settings: s) { started, output in
+            self.tunnelUp = false
+            let detail = output.isEmpty ? "" : ": \(output)"
+            self.log.log("Туннель не работает\(detail), запуск: ssh -D \(s.localPort) -p \(s.sshPort) \(s.server)")
+            self.startTunnel(settings: s, completion: completion)
+        }
+    }
+
+    private func startTunnel(settings s: Settings,
+                             completion: @escaping (TunnelSetupResult) -> Void) {
+        let existing = TunnelManager.runningTunnels(localPort: s.localPort)
+        if !existing.isEmpty {
+            let pids = existing.map { String($0.pid) }.joined(separator: ", ")
+            log.log("Останавливаю существующий SSH-процесс (PID \(pids))")
+        }
+        TunnelManager.stop(localPort: s.localPort) { [weak self] in
+            guard let self else { return }
+            if TunnelManager.isPortListening(localPort: s.localPort) {
+                let detail = "порт \(s.localPort) занят другим процессом"
+                self.log.log("ОШИБКА: запуск туннеля не удался: \(detail)")
+                completion(TunnelSetupResult(working: false, started: false, detail: detail))
+                return
+            }
+            TunnelManager.start(settings: s) { [weak self] started, output in
+                guard let self else { return }
                 guard started else {
-                    self.log.log("ОШИБКА: запуск туннеля не удался\(output.isEmpty ? "" : ": \(output)"), \(appName) не запущен")
-                    self.actionBusy = false
+                    let detail = output.isEmpty ? "" : ": \(output)"
+                    self.log.log("ОШИБКА: запуск туннеля не удался\(detail)")
+                    completion(TunnelSetupResult(working: false, started: false, detail: output))
                     return
                 }
                 self.log.log("Команда запуска выполнена, проверка туннеля")
-                TunnelManager.check(localPort: s.localPort) { working, _ in
+                TunnelManager.check(localPort: s.localPort) { [weak self] working, checkOutput in
+                    guard let self else { return }
                     self.tunnelUp = working
-                    guard working else {
-                        self.log.log("ОШИБКА: туннель не работает после запуска, \(appName) не запущен")
-                        self.actionBusy = false
-                        return
+                    let detail = checkOutput.isEmpty ? "" : ": \(checkOutput)"
+                    self.log.log(working ? "Туннель работает" : "Туннель не работает\(detail)")
+                    if working {
+                        self.ensureMonitor()
                     }
-                    self.log.log("Туннель запущен")
-                    launch(s)
-                    self.ensureMonitor()
-                    self.actionBusy = false
+                    completion(TunnelSetupResult(
+                        working: working,
+                        started: true,
+                        detail: working ? "" : checkOutput
+                    ))
                 }
+            }
+        }
+    }
+
+    private func verifyTelegram(settings s: Settings, actionName: String,
+                                completion: @escaping (Bool) -> Void) {
+        log.log("Проверка доступности Telegram через туннель")
+        TunnelManager.checkTelegram(localPort: s.localPort) { [weak self] ok, output in
+            guard let self else { return }
+            if ok {
+                completion(true)
+                return
+            }
+            let detail = output.isEmpty ? "" : ": \(output)"
+            self.log.log("ОШИБКА: Telegram недоступен через туннель (сервер \(s.server))\(detail), \(actionName) не запущен")
+            completion(false)
+        }
+    }
+
+    private func launchWithTunnel(appName: String, requiresTelegram: Bool = false,
+                                  launch: @escaping (Settings) -> Void) {
+        let s = settings
+        log.log("Проверка туннеля перед запуском \(appName)")
+        ensureTunnel(settings: s) { [weak self] result in
+            guard let self else { return }
+            guard result.working else {
+                let detail = result.detail.isEmpty ? "" : ": \(result.detail)"
+                self.log.log("ОШИБКА: туннель не работает\(detail), \(appName) не запущен")
+                self.actionBusy = false
+                return
+            }
+            let launchApp = { [weak self] in
+                guard let self else { return }
+                launch(s)
+                self.actionBusy = false
+            }
+            if requiresTelegram {
+                self.verifyTelegram(settings: s, actionName: appName) { ok in
+                    if ok {
+                        launchApp()
+                    } else {
+                        self.actionBusy = false
+                    }
+                }
+            } else {
+                launchApp()
             }
         }
     }
@@ -481,30 +543,19 @@ final class AppState: ObservableObject {
     private func ensureTunnelForOpencodeTelegram() {
         let s = settings
         log.log("Opencode Telegram: проверка туннеля")
-        TunnelManager.check(localPort: s.localPort) { [weak self] ok, _ in
+        ensureTunnel(settings: s) { [weak self] result in
             guard let self else { return }
-            if ok {
-                self.tunnelUp = true
-                self.startOtServices()
+            guard result.working else {
+                let detail = result.detail.isEmpty ? "" : ": \(result.detail)"
+                self.log.log("ОШИБКА: туннель не работает\(detail), Opencode Telegram не запущен")
+                self.otBusy = false
                 return
             }
-            self.log.log("Туннель не работает, запуск: ssh -D \(s.localPort) -p \(s.sshPort) \(s.server)")
-            TunnelManager.start(settings: s) { started, output in
-                guard started else {
-                    self.log.log("ОШИБКА: запуск туннеля не удался\(output.isEmpty ? "" : ": \(output)"), Opencode Telegram не запущен")
-                    self.otBusy = false
-                    return
-                }
-                TunnelManager.check(localPort: s.localPort) { working, _ in
-                    self.tunnelUp = working
-                    guard working else {
-                        self.log.log("ОШИБКА: туннель не работает после запуска, Opencode Telegram не запущен")
-                        self.otBusy = false
-                        return
-                    }
-                    self.log.log("Туннель запущен")
-                    self.ensureMonitor()
+            self.verifyTelegram(settings: s, actionName: "Opencode Telegram") { ok in
+                if ok {
                     self.startOtServices()
+                } else {
+                    self.otBusy = false
                 }
             }
         }

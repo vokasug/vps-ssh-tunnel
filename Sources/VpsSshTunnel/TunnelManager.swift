@@ -1,6 +1,27 @@
 import Foundation
 import AppKit
 
+struct TunnelProcess {
+    let pid: Int32
+    let arguments: [String]
+
+    var target: String {
+        arguments.last ?? ""
+    }
+
+    func matches(settings: Settings) -> Bool {
+        guard let dIndex = arguments.firstIndex(of: "-D"),
+              arguments.indices.contains(dIndex + 1),
+              arguments[dIndex + 1] == String(settings.localPort),
+              let pIndex = arguments.firstIndex(of: "-p"),
+              arguments.indices.contains(pIndex + 1),
+              arguments[pIndex + 1] == String(settings.sshPort) else {
+            return false
+        }
+        return target == settings.server
+    }
+}
+
 enum TunnelManager {
 
     @discardableResult
@@ -31,16 +52,55 @@ enum TunnelManager {
         }
     }
 
+    static func runningTunnels(localPort: Int) -> [TunnelProcess] {
+        let (status, output) = runSync("/usr/bin/pgrep", ["-f", "ssh -D \(localPort)"])
+        guard status == 0 else { return [] }
+        return output.split(whereSeparator: { $0.isNewline }).compactMap { line in
+            guard let pid = Int32(line) else { return nil }
+            let (psStatus, command) = runSync("/bin/ps", ["-ww", "-p", "\(pid)", "-o", "command="])
+            guard psStatus == 0 else { return nil }
+            let arguments = command.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+            guard let executable = arguments.first,
+                  URL(fileURLWithPath: executable).lastPathComponent == "ssh",
+                  let dIndex = arguments.firstIndex(of: "-D"),
+                  arguments.indices.contains(dIndex + 1),
+                  Int(arguments[dIndex + 1]) == localPort else {
+                return nil
+            }
+            return TunnelProcess(pid: pid, arguments: arguments)
+        }
+    }
+
     static func isTunnelProcessRunning(localPort: Int) -> Bool {
-        let (status, _) = runSync("/usr/bin/pgrep", ["-f", "ssh -D \(localPort)"])
-        return status == 0
+        !runningTunnels(localPort: localPort).isEmpty
+    }
+
+    static func isPortListening(localPort: Int) -> Bool {
+        let (status, output) = runSync("/usr/sbin/lsof", [
+            "-nP", "-iTCP:\(localPort)", "-sTCP:LISTEN", "-t"
+        ])
+        if status == 0 && !output.isEmpty { return true }
+        for host in ["127.0.0.1", "::1"] {
+            let (ncStatus, _) = runSync("/usr/bin/nc", ["-z", "-G", "1", host, "\(localPort)"])
+            if ncStatus == 0 { return true }
+        }
+        return false
     }
 
     static func check(localPort: Int, completion: @escaping (Bool, String) -> Void) {
+        checkURL("https://example.com", localPort: localPort, completion: completion)
+    }
+
+    static func checkTelegram(localPort: Int, completion: @escaping (Bool, String) -> Void) {
+        checkURL("https://api.telegram.org", localPort: localPort, completion: completion)
+    }
+
+    private static func checkURL(_ url: String, localPort: Int,
+                                 completion: @escaping (Bool, String) -> Void) {
         runAsync("/usr/bin/curl", [
             "-4", "--socks5", "127.0.0.1:\(localPort)",
             "-sS", "-o", "/dev/null", "-w", "%{http_code}",
-            "--max-time", "10", "https://api.telegram.org"
+            "--max-time", "10", url
         ]) { status, output in
             let detail = output.components(separatedBy: .newlines).joined(separator: " ")
             completion(status == 0 && (100...599).contains(Int(output) ?? 0), detail)
@@ -66,7 +126,17 @@ enum TunnelManager {
 
     static func stop(localPort: Int, completion: @escaping () -> Void) {
         runAsync("/usr/bin/pkill", ["-f", "ssh -D \(localPort)"]) { _, _ in
-            completion()
+            waitForStop(localPort: localPort, completion: completion)
+        }
+    }
+
+    private static func waitForStop(localPort: Int, completion: @escaping () -> Void) {
+        DispatchQueue.global(qos: .userInitiated).async {
+            let deadline = Date().addingTimeInterval(2)
+            while isTunnelProcessRunning(localPort: localPort) && Date() < deadline {
+                Thread.sleep(forTimeInterval: 0.1)
+            }
+            DispatchQueue.main.async { completion() }
         }
     }
 
