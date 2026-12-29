@@ -4,8 +4,8 @@ set -euo pipefail
 APP_NAME="VPS SSH Tunnel"
 BUNDLE_ID="local.vps-ssh-tunnel"
 EXECUTABLE="VpsSshTunnel"
-APP_VERSION="2.3.2"
-BUILD_NUMBER="2"
+APP_VERSION="2.4.0"
+BUILD_NUMBER="5"
 DIST="dist"
 APP_DIR="$DIST/$APP_NAME.app"
 

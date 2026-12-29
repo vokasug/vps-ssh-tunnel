@@ -1,5 +1,10 @@
 import SwiftUI
 
+final class LogScrollState: ObservableObject {
+    var isAtBottom = true
+    var observedText = ""
+}
+
 struct ContentView: View {
     @ObservedObject var state: AppState
     @ObservedObject var log: LogStore
@@ -11,6 +16,7 @@ struct ContentView: View {
 
     private enum Field { case server, localPort, sshPort }
     @FocusState private var focusedField: Field?
+    @StateObject private var logScroll = LogScrollState()
 
     var body: some View {
         VStack(spacing: 16) {
@@ -26,7 +32,7 @@ struct ContentView: View {
             logCard
         }
         .padding(16)
-        .frame(minWidth: 740, minHeight: 560)
+        .frame(minWidth: 800, minHeight: 700)
         .background(
             LinearGradient(
                 colors: [Color.accentColor.opacity(0.08), Color.accentColor.opacity(0.02), .clear],
@@ -110,6 +116,7 @@ struct ContentView: View {
                              text: $state.sshPort, field: .sshPort)
                     .frame(width: 80)
             }
+            .disabled(state.blocksUserActions)
 
             HStack(spacing: 10) {
                 controlButton(title: "Старт", hint: "⌘T", icon: "play.fill", prominent: true) {
@@ -127,10 +134,18 @@ struct ContentView: View {
 
                 Spacer()
             }
-            .disabled(state.actionBusy)
+            .disabled(state.blocksUserActions)
 
             Toggle("Восстанавливать туннель при обрыве", isOn: $state.autoRestart)
                 .toggleStyle(.switch)
+                .disabled(state.blocksUserActions)
+
+            if let monitorStatus = state.monitorStatusText {
+                Text(monitorStatus)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
     }
 
@@ -145,7 +160,7 @@ struct ContentView: View {
                 action: { state.telegramTapped() }
             )
             .keyboardShortcut("g", modifiers: .command)
-            .disabled(state.actionBusy)
+            .disabled(state.blocksUserActions)
 
             serviceButton(
                 title: "Chrome",
@@ -154,7 +169,7 @@ struct ContentView: View {
                 action: { state.chromeTapped() }
             )
             .keyboardShortcut("b", modifiers: .command)
-            .disabled(state.actionBusy)
+            .disabled(state.blocksUserActions)
 
             serviceButton(
                 title: "Brave",
@@ -163,7 +178,7 @@ struct ContentView: View {
                 action: { state.braveTapped() }
             )
             .keyboardShortcut("r", modifiers: .command)
-            .disabled(state.actionBusy)
+            .disabled(state.blocksUserActions)
 
             serviceButton(
                 title: "Yandex",
@@ -172,7 +187,7 @@ struct ContentView: View {
                 action: { state.yandexTapped() }
             )
             .keyboardShortcut("y", modifiers: .command)
-            .disabled(state.actionBusy)
+            .disabled(state.blocksUserActions)
 
             serviceButton(
                 title: "Opencode Telegram",
@@ -190,6 +205,7 @@ struct ContentView: View {
                 action: { state.opencodeTelegramTapped() }
             )
             .keyboardShortcut("o", modifiers: .command)
+            .disabled(state.blocksUserActions)
         }
     }
 
@@ -205,22 +221,51 @@ struct ContentView: View {
                 .controlSize(.small)
             }
 
-            ScrollViewReader { proxy in
-                ScrollView {
-                    VStack(spacing: 0) {
-                        Text(log.text.isEmpty ? " " : log.text)
-                            .font(.system(.callout, design: .monospaced))
-                            .textSelection(.enabled)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(10)
-                        Color.clear.frame(height: 1).id("bottom")
+            GeometryReader { viewport in
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        VStack(spacing: 0) {
+                            Text(log.text.isEmpty ? " " : log.text)
+                                .font(.system(.callout, design: .monospaced))
+                                .textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(10)
+                            Color.clear
+                                .frame(height: 1)
+                                .id("bottom")
+                                .background(
+                                    GeometryReader { geometry in
+                                        Color.clear.preference(
+                                            key: LogBottomPreferenceKey.self,
+                                            value: geometry.frame(in: .named("logScroll")).maxY
+                                        )
+                                    }
+                                )
+                        }
                     }
-                }
-                .background(Color(nsColor: .textBackgroundColor))
-                .clipShape(RoundedRectangle(cornerRadius: 8))
-                .overlay(RoundedRectangle(cornerRadius: 8).stroke(.quaternary))
-                .onChange(of: log.text) { _ in
-                    proxy.scrollTo("bottom", anchor: .bottom)
+                    .coordinateSpace(name: "logScroll")
+                    .onAppear {
+                        logScroll.observedText = log.text
+                        if logScroll.isAtBottom {
+                            proxy.scrollTo("bottom", anchor: .bottom)
+                        }
+                    }
+                    .background(Color(nsColor: .textBackgroundColor))
+                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                    .overlay(RoundedRectangle(cornerRadius: 8).stroke(.quaternary))
+                    .onPreferenceChange(LogBottomPreferenceKey.self) { bottom in
+                        guard log.text == logScroll.observedText else { return }
+                        let atBottom = bottom <= viewport.size.height + 8
+                        if logScroll.isAtBottom != atBottom {
+                            logScroll.isAtBottom = atBottom
+                        }
+                    }
+                    .onChange(of: log.text) { _ in
+                        let shouldFollow = logScroll.isAtBottom
+                        logScroll.observedText = log.text
+                        guard shouldFollow else { return }
+                        proxy.scrollTo("bottom", anchor: .bottom)
+                    }
                 }
             }
             .frame(minHeight: 240)
@@ -387,5 +432,13 @@ struct ContentView: View {
                 .stroke(.quaternary)
         )
         .shadow(color: .black.opacity(0.07), radius: 8, y: 3)
+    }
+}
+
+private struct LogBottomPreferenceKey: PreferenceKey {
+    static let defaultValue: CGFloat = 0
+
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        value = nextValue()
     }
 }

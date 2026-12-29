@@ -22,6 +22,54 @@ struct TunnelProcess {
     }
 }
 
+struct TunnelCheckResult {
+    let working: Bool
+    let processRunning: Bool
+    let portListening: Bool
+    let curlExitCode: Int32
+    let localPort: Int
+
+    var failureDescription: String {
+        guard !working else { return "туннель работает" }
+        guard processRunning else {
+            if portListening {
+                return "туннель не запущен: локальный порт \(localPort) занят другим процессом"
+            }
+            return "туннель не запущен: локальный порт \(localPort) не принимает подключения"
+        }
+
+        let reason: String
+        switch curlExitCode {
+        case 5:
+            reason = "локальный прокси не смог подключиться"
+        case 6:
+            reason = "не удалось определить адрес проверочного сервера"
+        case 7:
+            reason = "SSH-сеанс запущен, но локальный прокси не отвечает"
+        case 28:
+            reason = "проверка через туннель не завершилась за 10 секунд"
+        case 35, 52, 56:
+            reason = "соединение через туннель оборвалось"
+        default:
+            reason = curlExitCode == 0
+                ? "сервер вернул некорректный HTTP-ответ"
+                : "проверка через прокси не прошла (код curl \(curlExitCode))"
+        }
+        return "туннель не отвечает: \(reason)"
+    }
+}
+
+struct TunnelStopResult {
+    let wasRunning: Bool
+    let stopped: Bool
+    let portListening: Bool
+}
+
+struct AppLaunchResult {
+    let success: Bool
+    let errorMessage: String?
+}
+
 enum TunnelManager {
 
     @discardableResult
@@ -87,23 +135,79 @@ enum TunnelManager {
         return false
     }
 
-    static func check(localPort: Int, completion: @escaping (Bool, String) -> Void) {
-        checkURL("https://example.com", localPort: localPort, completion: completion)
+    static func check(localPort: Int, completion: @escaping (TunnelCheckResult) -> Void) {
+        requestThroughProxy("https://example.com", localPort: localPort) { status, output in
+            if proxyRequestSucceeded(status: status, output: output) {
+                completion(TunnelCheckResult(
+                    working: true,
+                    processRunning: true,
+                    portListening: true,
+                    curlExitCode: status,
+                    localPort: localPort
+                ))
+                return
+            }
+
+            DispatchQueue.global(qos: .userInitiated).async {
+                let processRunning = isTunnelProcessRunning(localPort: localPort)
+                let portListening = processRunning ? true : isPortListening(localPort: localPort)
+                DispatchQueue.main.async {
+                    completion(TunnelCheckResult(
+                        working: false,
+                        processRunning: processRunning,
+                        portListening: portListening,
+                        curlExitCode: status,
+                        localPort: localPort
+                    ))
+                }
+            }
+        }
     }
 
-    static func checkTelegram(localPort: Int, completion: @escaping (Bool, String) -> Void) {
-        checkURL("https://api.telegram.org", localPort: localPort, completion: completion)
+    static func checkTelegram(localPort: Int,
+                              completion: @escaping (_ available: Bool, _ failureReason: String) -> Void) {
+        requestThroughProxy("https://api.telegram.org", localPort: localPort) { status, output in
+            if proxyRequestSucceeded(status: status, output: output) {
+                completion(true, "")
+            } else {
+                completion(false, proxyFailureReason(status))
+            }
+        }
     }
 
-    private static func checkURL(_ url: String, localPort: Int,
-                                 completion: @escaping (Bool, String) -> Void) {
+    private static func requestThroughProxy(_ url: String, localPort: Int,
+                                            completion: @escaping (Int32, String) -> Void) {
         runAsync("/usr/bin/curl", [
             "-4", "--socks5", "127.0.0.1:\(localPort)",
             "-sS", "-o", "/dev/null", "-w", "%{http_code}",
             "--max-time", "10", url
         ]) { status, output in
             let detail = output.components(separatedBy: .newlines).joined(separator: " ")
-            completion(status == 0 && (100...599).contains(Int(output) ?? 0), detail)
+            completion(status, detail)
+        }
+    }
+
+    private static func proxyRequestSucceeded(status: Int32, output: String) -> Bool {
+        guard status == 0 else { return false }
+        let code = Int(output.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
+        return (100...599).contains(code)
+    }
+
+    private static func proxyFailureReason(_ status: Int32) -> String {
+        if status == 0 { return "сервер вернул некорректный HTTP-ответ" }
+        switch status {
+        case 5:
+            return "локальный прокси не смог подключиться"
+        case 6:
+            return "не удалось определить адрес сервера"
+        case 7:
+            return "локальный прокси не отвечает"
+        case 28:
+            return "запрос не завершился за 10 секунд"
+        case 35, 52, 56:
+            return "соединение через туннель оборвалось"
+        default:
+            return "проверка через прокси не прошла (код curl \(status))"
         }
     }
 
@@ -124,19 +228,63 @@ enum TunnelManager {
         }
     }
 
-    static func stop(localPort: Int, completion: @escaping () -> Void) {
-        runAsync("/usr/bin/pkill", ["-f", "ssh -D \(localPort)"]) { _, _ in
-            waitForStop(localPort: localPort, completion: completion)
+    static func describeStartFailure(_ output: String) -> String {
+        let lower = output.lowercased()
+        if lower.contains("permission denied") {
+            return "SSH-сервер отклонил подключение: проверьте ключ и имя пользователя"
         }
+        if lower.contains("host key verification failed")
+            || lower.contains("remote host identification has changed") {
+            return "SSH-сервер не прошёл проверку ключа"
+        }
+        if lower.contains("could not resolve hostname") {
+            return "не удалось определить адрес SSH-сервера"
+        }
+        if lower.contains("connection timed out") || lower.contains("operation timed out") {
+            return "SSH-сервер не ответил вовремя"
+        }
+        if lower.contains("connection refused") {
+            return "SSH-сервер отклонил подключение"
+        }
+        if lower.contains("no route to host") || lower.contains("network is unreachable") {
+            return "SSH-сервер недоступен по сети"
+        }
+        if lower.contains("address already in use") {
+            return "локальный порт уже используется"
+        }
+        if lower.contains("connection closed") || lower.contains("connection reset") {
+            return "SSH-сервер закрыл подключение"
+        }
+
+        let line = output.split(whereSeparator: { $0.isNewline })
+            .map(String.init)
+            .last(where: { !$0.trimmingCharacters(in: .whitespaces).isEmpty }) ?? ""
+        let compact = line.replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !compact.isEmpty else { return "SSH-сервер не сообщил причину" }
+        return "SSH-сервер вернул ошибку: \(String(compact.prefix(240)))"
     }
 
-    private static func waitForStop(localPort: Int, completion: @escaping () -> Void) {
+    static func stop(localPort: Int, completion: @escaping (TunnelStopResult) -> Void) {
         DispatchQueue.global(qos: .userInitiated).async {
-            let deadline = Date().addingTimeInterval(2)
-            while isTunnelProcessRunning(localPort: localPort) && Date() < deadline {
-                Thread.sleep(forTimeInterval: 0.1)
+            let wasRunning = isTunnelProcessRunning(localPort: localPort)
+            if wasRunning {
+                _ = runSync("/usr/bin/pkill", ["-f", "ssh -D \(localPort)"])
+                let deadline = Date().addingTimeInterval(2)
+                while isTunnelProcessRunning(localPort: localPort) && Date() < deadline {
+                    Thread.sleep(forTimeInterval: 0.1)
+                }
             }
-            DispatchQueue.main.async { completion() }
+            let processRunning = isTunnelProcessRunning(localPort: localPort)
+            let stopped = !processRunning
+            let portListening = stopped ? isPortListening(localPort: localPort) : true
+            DispatchQueue.main.async {
+                completion(TunnelStopResult(
+                    wasRunning: wasRunning,
+                    stopped: stopped,
+                    portListening: portListening
+                ))
+            }
         }
     }
 
@@ -162,56 +310,149 @@ enum TunnelManager {
         isAppRunning(bundleId: "com.brave.Browser")
     }
 
-    static func quitApp(processName: String, bundleId: String, completion: @escaping () -> Void) {
+    static func quitApp(processName: String, bundleId: String,
+                        completion: @escaping (Bool) -> Void) {
         runAsync("/usr/bin/pkill", ["-x", processName]) { _, _ in
-            DispatchQueue.global(qos: .userInitiated).async {
-                var attempts = 0
-                while attempts < 50, isAppRunning(bundleId: bundleId) {
-                    Thread.sleep(forTimeInterval: 0.1)
-                    attempts += 1
+            let deadline = Date().addingTimeInterval(5)
+            func poll() {
+                if !isAppRunning(bundleId: bundleId) {
+                    completion(true)
+                    return
                 }
-                DispatchQueue.main.async { completion() }
+                if Date() >= deadline {
+                    completion(false)
+                    return
+                }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
+                    poll()
+                }
             }
+            poll()
         }
     }
 
-    static func quitChrome(completion: @escaping () -> Void) {
+    static func quitChrome(completion: @escaping (Bool) -> Void) {
         quitApp(processName: "Google Chrome", bundleId: "com.google.Chrome", completion: completion)
     }
 
-    static func quitYandex(completion: @escaping () -> Void) {
+    static func quitYandex(completion: @escaping (Bool) -> Void) {
         quitApp(processName: "Yandex", bundleId: "ru.yandex.desktop.yandex-browser", completion: completion)
     }
 
-    static func quitBrave(completion: @escaping () -> Void) {
+    static func quitBrave(completion: @escaping (Bool) -> Void) {
         quitApp(processName: "Brave Browser", bundleId: "com.brave.Browser", completion: completion)
     }
 
-    static func openTelegram() {
-        let path = FileManager.default.fileExists(atPath: "/Applications/Telegram.app")
-            ? "/Applications/Telegram.app"
-            : "/Applications/Telegram Desktop.app"
-        runAsync("/usr/bin/open", [path]) { _, _ in }
+    static func openTelegram(completion: @escaping (AppLaunchResult) -> Void) {
+        let standard = FileManager.default.fileExists(atPath: "/Applications/Telegram.app")
+        let path = standard ? "/Applications/Telegram.app" : "/Applications/Telegram Desktop.app"
+        guard FileManager.default.fileExists(atPath: path) else {
+            completion(AppLaunchResult(success: false, errorMessage: "приложение Telegram не найдено"))
+            return
+        }
+        runAsync("/usr/bin/open", [path]) { status, _ in
+            guard status == 0 else {
+                completion(AppLaunchResult(success: false, errorMessage: "не удалось открыть Telegram"))
+                return
+            }
+            waitForRunningApp(
+                bundleId: "com.tdesktop.Telegram",
+                appName: "Telegram",
+                requiredArgument: nil,
+                missingArgumentMessage: "",
+                completion: completion
+            )
+        }
     }
 
-    static func openChrome(localPort: Int) {
-        runAsync("/usr/bin/open", [
-            "-a", "Google Chrome",
-            "--args", "--proxy-server=socks5://127.0.0.1:\(localPort)"
-        ]) { _, _ in }
+    static func openChrome(localPort: Int, completion: @escaping (AppLaunchResult) -> Void) {
+        launchBrowser(appName: "Chrome", applicationName: "Google Chrome",
+                      bundleId: "com.google.Chrome", localPort: localPort, completion: completion)
     }
 
-    static func openYandex(localPort: Int) {
-        runAsync("/usr/bin/open", [
-            "-a", "Yandex",
-            "--args", "--proxy-server=socks5://127.0.0.1:\(localPort)"
-        ]) { _, _ in }
+    static func openYandex(localPort: Int, completion: @escaping (AppLaunchResult) -> Void) {
+        launchBrowser(appName: "Yandex", applicationName: "Yandex",
+                      bundleId: "ru.yandex.desktop.yandex-browser", localPort: localPort, completion: completion)
     }
 
-    static func openBrave(localPort: Int) {
-        runAsync("/usr/bin/open", [
-            "-a", "Brave Browser",
-            "--args", "--proxy-server=socks5://127.0.0.1:\(localPort)"
-        ]) { _, _ in }
+    static func openBrave(localPort: Int, completion: @escaping (AppLaunchResult) -> Void) {
+        launchBrowser(appName: "Brave", applicationName: "Brave Browser",
+                      bundleId: "com.brave.Browser", localPort: localPort, completion: completion)
+    }
+
+    private static func launchBrowser(appName: String, applicationName: String,
+                                      bundleId: String, localPort: Int,
+                                      completion: @escaping (AppLaunchResult) -> Void) {
+        let proxyArgument = "--proxy-server=socks5://127.0.0.1:\(localPort)"
+        runAsync("/usr/bin/open", ["-a", applicationName, "--args", proxyArgument]) { status, _ in
+            guard status == 0 else {
+                completion(AppLaunchResult(success: false, errorMessage: "не удалось открыть \(appName)"))
+                return
+            }
+            waitForRunningApp(
+                bundleId: bundleId,
+                appName: appName,
+                requiredArgument: proxyArgument,
+                missingArgumentMessage: "\(appName) запущен, но без прокси 127.0.0.1:\(localPort)",
+                completion: completion
+            )
+        }
+    }
+
+    private static func waitForRunningApp(bundleId: String, appName: String,
+                                          requiredArgument: String?,
+                                          missingArgumentMessage: String,
+                                          timeout: TimeInterval = 10,
+                                          completion: @escaping (AppLaunchResult) -> Void) {
+        let deadline = Date().addingTimeInterval(timeout)
+
+        func poll() {
+            let applications = NSWorkspace.shared.runningApplications.filter {
+                $0.bundleIdentifier == bundleId && !$0.isTerminated
+            }
+
+            if let argument = requiredArgument {
+                if applications.contains(where: {
+                    $0.isFinishedLaunching && appHasArgument($0, argument)
+                }) {
+                    completion(AppLaunchResult(success: true, errorMessage: nil))
+                    return
+                }
+            } else if applications.contains(where: { $0.isFinishedLaunching }) {
+                completion(AppLaunchResult(success: true, errorMessage: nil))
+                return
+            }
+
+            if Date() >= deadline {
+                let message: String
+                if !applications.isEmpty {
+                    if let requiredArgument,
+                       applications.contains(where: { appHasArgument($0, requiredArgument) }) {
+                        message = "\(appName) не завершил запуск"
+                    } else if requiredArgument == nil {
+                        message = "\(appName) не завершил запуск"
+                    } else {
+                        message = missingArgumentMessage
+                    }
+                } else {
+                    message = "\(appName) не появился после запуска"
+                }
+                completion(AppLaunchResult(success: false, errorMessage: message))
+                return
+            }
+
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
+                poll()
+            }
+        }
+
+        poll()
+    }
+
+    private static func appHasArgument(_ app: NSRunningApplication, _ argument: String) -> Bool {
+        let (status, command) = runSync("/bin/ps", [
+            "-ww", "-p", "\(app.processIdentifier)", "-o", "command="
+        ])
+        return status == 0 && command.contains(argument)
     }
 }

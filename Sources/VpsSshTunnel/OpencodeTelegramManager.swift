@@ -11,11 +11,27 @@ final class OpencodeTelegramManager {
 
     private let queue = DispatchQueue(label: "opencode-telegram.orchestration")
     private var owned: [String: Process] = [:]
+    private var expectedTerminationPIDs = Set<Int32>()
+    private var processExitHandler: ((String) -> Void)?
 
     struct Status {
         let serve: Bool
         let bot: Bool
         var running: Bool { serve && bot }
+    }
+
+    private static func displayName(_ name: String) -> String {
+        switch name {
+        case "serve": return "OpenCode V2 service"
+        case "bot": return "Telegram-бот OpenCode"
+        default: return name
+        }
+    }
+
+    func setProcessExitHandler(_ handler: @escaping (String) -> Void) {
+        queue.async {
+            self.processExitHandler = handler
+        }
     }
 
     func probeAsync(completion: @escaping (Status) -> Void) {
@@ -25,18 +41,24 @@ final class OpencodeTelegramManager {
         }
     }
 
-    func start(log: @escaping (String) -> Void, completion: @escaping (Bool) -> Void) {
+    func start(log: @escaping (String) -> Void,
+               completion: @escaping (_ ok: Bool, _ failureMessage: String?) -> Void) {
         queue.async {
-            let finish: (Bool) -> Void = { ok in
-                DispatchQueue.main.async { completion(ok) }
+            let finish: (Bool, String?) -> Void = { ok, failure in
+                DispatchQueue.main.async { completion(ok, failure) }
             }
 
             if self.portOpen(self.servePort) {
                 log("OpenCode V2 service уже работает (порт \(self.servePort))")
             } else {
-                log("Запуск: opencode serve --service")
-                guard let serve = self.spawnLongRunning(self.opencodePath, ["serve", "--service"], name: "serve", log: log) else {
-                    finish(false)
+                log("Запускаю OpenCode V2 service")
+                guard let serve = self.spawnLongRunning(
+                    self.opencodePath,
+                    ["serve", "--service"],
+                    name: "serve",
+                    log: log
+                ) else {
+                    finish(false, "не удалось запустить OpenCode V2 service")
                     return
                 }
                 var up = false
@@ -45,9 +67,8 @@ final class OpencodeTelegramManager {
                     usleep(500_000)
                 }
                 guard up else {
-                    log("ОШИБКА: OpenCode V2 service не открыл порт \(self.servePort)")
                     self.terminateProcess(serve, name: "serve", log: log)
-                    finish(false)
+                    finish(false, "OpenCode V2 service не открыл порт \(self.servePort)")
                     return
                 }
                 self.owned["serve"] = serve
@@ -55,15 +76,15 @@ final class OpencodeTelegramManager {
             }
 
             if self.botRunning() {
-                log("opencode-telegram уже работает")
+                log("Telegram-бот OpenCode уже работает")
             } else {
                 let node = self.resolveNodePath()
                 let exec = node ?? self.botPath
                 let args = node != nil ? [self.botPath] : []
-                log("Запуск: \(exec) \(args.joined(separator: " "))")
+                log("Запускаю Telegram-бота OpenCode")
                 let offset = self.botLogOffset()
                 guard let bot = self.spawnLongRunning(exec, args, name: "bot", log: log) else {
-                    finish(false)
+                    finish(false, "не удалось запустить Telegram-бота OpenCode")
                     return
                 }
                 var started = false
@@ -73,16 +94,15 @@ final class OpencodeTelegramManager {
                     usleep(500_000)
                 }
                 guard started else {
-                    log("ОШИБКА: opencode-telegram не подтвердил запуск")
                     self.terminateProcess(bot, name: "bot", log: log)
-                    finish(false)
+                    finish(false, "Telegram-бот OpenCode не подтвердил запуск")
                     return
                 }
                 self.owned["bot"] = bot
-                log("opencode-telegram запущен")
+                log("Telegram-бот OpenCode запущен")
             }
 
-            finish(true)
+            finish(true, nil)
         }
     }
 
@@ -158,6 +178,7 @@ final class OpencodeTelegramManager {
     }
 
     private func killByPattern(_ pattern: String, name: String, log: (String) -> Void) {
+        let label = Self.displayName(name)
         _ = runOneShot("/usr/bin/pkill", ["-f", pattern], timeout: 6)
         var waited = 0.0
         while patternAlive(pattern), waited < 3 {
@@ -165,11 +186,11 @@ final class OpencodeTelegramManager {
             waited += 0.2
         }
         if patternAlive(pattern) {
-            log("\(name): не отвечает, посылаю SIGKILL")
+            log("\(label): не отвечает, завершаю принудительно")
             _ = runOneShot("/usr/bin/pkill", ["-9", "-f", pattern], timeout: 6)
             usleep(300_000)
         }
-        log("\(name): остановлен")
+        log("\(label): остановлен")
     }
 
     private func botLogURL() -> URL {
@@ -216,20 +237,33 @@ final class OpencodeTelegramManager {
             }
         }
         p.terminationHandler = { [weak self] proc in
-            log("\(name): процесс завершён (код \(proc.terminationStatus))")
-            self?.queue.async { self?.owned[name] = nil }
+            guard let self else { return }
+            let status = proc.terminationStatus
+            self.queue.async {
+                let wasOwned = self.owned[name] === proc
+                if wasOwned {
+                    self.owned[name] = nil
+                }
+                let expected = self.expectedTerminationPIDs.remove(proc.processIdentifier) != nil
+                guard wasOwned, !expected else { return }
+                let message = "\(Self.displayName(name)): неожиданно завершился (код \(status))"
+                let handler = self.processExitHandler
+                DispatchQueue.main.async { handler?(message) }
+            }
         }
         do {
             try p.run()
         } catch {
-            log("ОШИБКА: не удалось запустить \(name): \(error.localizedDescription)")
+            log("\(Self.displayName(name)): не удалось запустить процесс: \(error.localizedDescription)")
             return nil
         }
         return p
     }
 
     private func terminateProcess(_ p: Process, name: String, log: (String) -> Void) {
+        let label = Self.displayName(name)
         guard p.isRunning else { return }
+        expectedTerminationPIDs.insert(p.processIdentifier)
         p.interrupt()
         var waited = 0.0
         while p.isRunning, waited < 3 {
@@ -238,16 +272,17 @@ final class OpencodeTelegramManager {
         }
         if p.isRunning {
             p.terminate()
-            while p.isRunning, waited < 5 {
+            waited = 0
+            while p.isRunning, waited < 3 {
                 usleep(200_000)
                 waited += 0.2
             }
         }
         if p.isRunning {
-            log("\(name): не отвечает, посылаю SIGKILL")
+            log("\(label): не отвечает, завершаю принудительно")
             _ = runOneShot("/bin/kill", ["-9", String(p.processIdentifier)], timeout: 5)
             p.waitUntilExit()
         }
-        log("\(name): остановлен")
+        log("\(label): остановлен")
     }
 }

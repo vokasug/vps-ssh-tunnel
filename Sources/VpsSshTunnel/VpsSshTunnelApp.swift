@@ -16,8 +16,7 @@ struct VpsSshTunnelApp: App {
         WindowGroup("VPS SSH Tunnel") {
             ContentView(state: state)
         }
-        .defaultSize(width: 860, height: 650)
+        .defaultSize(width: 880, height: 720)
         .windowResizability(.contentMinSize)
     }
 }
-

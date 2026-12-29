@@ -1,16 +1,26 @@
 import Foundation
 import AppKit
 
+enum MonitorState {
+    case disabled
+    case waiting
+    case active
+    case paused
+}
+
 final class AppState: ObservableObject {
     @Published var server: String { didSet { if !loading { saveSettings() } } }
     @Published var localPort: String { didSet { if !loading { saveSettings() } } }
     @Published var sshPort: String { didSet { if !loading { saveSettings() } } }
     @Published var autoRestart: Bool {
         didSet {
-            if loading { return }
+            if loading || oldValue == autoRestart { return }
             saveSettings()
-            log.log(autoRestart ? "Автовосстановление включено" : "Автовосстановление выключено")
-            updateMonitor()
+            if autoRestart {
+                enableAutoRestart()
+            } else {
+                disableAutoRestart()
+            }
         }
     }
 
@@ -18,6 +28,8 @@ final class AppState: ObservableObject {
     @Published var tunnelUp: Bool?
     @Published var otRunning = false
     @Published private(set) var otBusy = false
+    @Published private(set) var tunnelBusy = false
+    @Published private(set) var monitorState: MonitorState = .disabled
 
     let log = LogStore()
     let sshHosts: [SshHost] = SshHost.loadFromSshConfig()
@@ -28,6 +40,8 @@ final class AppState: ObservableObject {
     private var monitorBusy = false
     private var monitorPolicy = MonitorPolicy()
     private var monitorSuspendedByScreenSleep = false
+    private var monitorGeneration = 0
+    private var autoRecoveryRetrying = false
 
     var settings: Settings {
         Settings(
@@ -36,6 +50,23 @@ final class AppState: ObservableObject {
             sshPort: Int(sshPort) ?? 22,
             autoRestart: autoRestart
         )
+    }
+
+    var blocksUserActions: Bool {
+        actionBusy || otBusy || tunnelBusy
+    }
+
+    var monitorStatusText: String? {
+        switch monitorState {
+        case .disabled:
+            return nil
+        case .waiting:
+            return "Ждёт запуска туннеля"
+        case .active:
+            return "Слежу за туннелем"
+        case .paused:
+            return "Приостановлено: экран выключен"
+        }
     }
 
     init() {
@@ -55,30 +86,24 @@ final class AppState: ObservableObject {
         autoRestart = s.autoRestart
         loading = false
         lastSaved = s
+        monitorState = s.autoRestart ? .waiting : .disabled
 
         log.log("Программа запущена")
         switch result {
         case .loaded:
-            log.log("Конфиг загружен: \(s.server), порт \(s.localPort), ssh-порт \(s.sshPort)")
+            log.log("Конфиг загружен: \(s.server), порт \(s.localPort), SSH-порт \(s.sshPort)")
         case .createdDefault:
             log.log("Конфиг не найден, создан с настройками по умолчанию")
         case .corruptedDefault:
             log.log("Конфиг повреждён, сброшен на настройки по умолчанию")
         }
-        if s.autoRestart {
-            log.log("Проверка туннеля при запуске")
-            TunnelManager.check(localPort: s.localPort) { [weak self] ok, output in
-                guard let self else { return }
-                self.tunnelUp = ok
-                self.log.log(ok ? "Туннель работает" : "Туннель не работает\(output.isEmpty ? "" : ": \(output)")")
-                if ok {
-                    self.ensureMonitor()
-                } else {
-                    self.log.log("Туннель не работает, мониторинг не запущен")
-                }
-            }
+
+        OpencodeTelegramManager.shared.setProcessExitHandler { [weak self] message in
+            self?.log.log(message)
+            self?.refreshOtStatus()
         }
 
+        checkTunnelAtStartup(settings: s)
         refreshOtStatus()
 
         NotificationCenter.default.addObserver(
@@ -96,8 +121,8 @@ final class AppState: ObservableObject {
         ) { [weak self] _ in
             guard let self, self.monitorTimer != nil else { return }
             self.monitorSuspendedByScreenSleep = true
-            self.log.log("Экран выключен, автовосстановление приостановлено")
-            self.stopMonitor()
+            _ = self.stopMonitorTimer()
+            self.log.log("Экран выключен. Мониторинг приостановлен")
         }
 
         NSWorkspace.shared.notificationCenter.addObserver(
@@ -107,9 +132,18 @@ final class AppState: ObservableObject {
         ) { [weak self] _ in
             guard let self, self.monitorSuspendedByScreenSleep else { return }
             self.monitorSuspendedByScreenSleep = false
-            self.log.log("Экран включён, автовосстановление возобновлено")
-            self.ensureMonitor()
-            self.monitorTick()
+            guard self.autoRestart else {
+                self.monitorState = .disabled
+                self.log.log("Экран включён. Автовосстановление выключено")
+                return
+            }
+            if self.startMonitorIfNeeded() {
+                self.log.log("Экран включён. Мониторинг возобновлён")
+                self.monitorTick()
+            } else {
+                self.monitorState = .waiting
+                self.log.log("Экран включён. Мониторинг не возобновлён")
+            }
         }
     }
 
@@ -119,472 +153,713 @@ final class AppState: ObservableObject {
         lastSaved = s
         do {
             try store.save(s)
-            log.log("Конфиг сохранён")
         } catch {
             log.log("ОШИБКА: не удалось сохранить конфиг: \(error.localizedDescription)")
         }
     }
 
-    func startTapped() {
-        guard !actionBusy else {
-            log.log("Старт уже выполняется, повторное нажатие проигнорировано")
-            return
-        }
+    private func checkTunnelAtStartup(settings s: Settings) {
         actionBusy = true
-        log.log("Старт: проверка туннеля")
+        log.beginOperation("Проверка туннеля при запуске")
+        TunnelManager.check(localPort: s.localPort) { [weak self] result in
+            guard let self else { return }
+            self.tunnelUp = result.working
+            if result.working {
+                self.log.step("Туннель работает")
+                self.autoRecoveryRetrying = false
+                self.monitorPolicy.reset()
+                if self.autoRestart, self.startMonitorIfNeeded() {
+                    self.log.step("Мониторинг запущен: проверка каждые 10 секунд")
+                }
+            } else {
+                self.log.step(Self.sentence(result.failureDescription))
+                if self.autoRestart {
+                    self.log.step("Автовосстановление начнёт работать после запуска туннеля")
+                }
+            }
+            self.actionBusy = false
+        }
+    }
+
+    private func enableAutoRestart() {
+        actionBusy = true
+        invalidateMonitorCheck()
+        monitorState = .waiting
+        log.beginOperation("Вы включаете автовосстановление")
+        log.step("Автовосстановление включено")
+        let port = settings.localPort
+
+        TunnelManager.check(localPort: port) { [weak self] result in
+            guard let self else { return }
+            guard self.autoRestart else {
+                self.actionBusy = false
+                return
+            }
+            self.tunnelUp = result.working
+            if result.working {
+                self.log.step("Туннель работает")
+                self.autoRecoveryRetrying = false
+                self.monitorPolicy.reset()
+                if self.startMonitorIfNeeded() {
+                    self.log.step("Мониторинг запущен: проверка каждые 10 секунд")
+                }
+            } else {
+                self.monitorState = .waiting
+                self.log.step(Self.sentence(result.failureDescription))
+                self.log.step("Автовосстановление начнёт работать после запуска туннеля")
+            }
+            self.actionBusy = false
+        }
+    }
+
+    private func disableAutoRestart() {
+        log.beginOperation("Вы выключаете автовосстановление")
+        log.step("Автовосстановление выключено")
+        if stopMonitorTimer() {
+            log.step("Мониторинг остановлен")
+        }
+    }
+
+    @discardableResult
+    private func startMonitorIfNeeded() -> Bool {
+        guard autoRestart, !monitorSuspendedByScreenSleep, monitorTimer == nil else {
+            return false
+        }
+        installMonitorTimer()
+        monitorState = .active
+        return true
+    }
+
+    private func installMonitorTimer() {
+        monitorTimer?.invalidate()
+        monitorTimer = nil
+        monitorPolicy.reset()
+        monitorBusy = false
+        monitorTimer = Timer.scheduledTimer(withTimeInterval: 10, repeats: true) { [weak self] _ in
+            self?.monitorTick()
+        }
+    }
+
+    private func restartMonitorTimerAfterAttempt() {
+        guard autoRestart, monitorTimer != nil, !monitorSuspendedByScreenSleep else { return }
+        installMonitorTimer()
+        monitorState = .active
+    }
+
+    @discardableResult
+    private func stopMonitorTimer() -> Bool {
+        monitorGeneration &+= 1
+        let wasActive = monitorTimer != nil
+        monitorTimer?.invalidate()
+        monitorTimer = nil
+        monitorBusy = false
+        monitorPolicy.reset()
+        autoRecoveryRetrying = false
+        if autoRestart {
+            monitorState = monitorSuspendedByScreenSleep ? .paused : .waiting
+        } else {
+            monitorState = .disabled
+        }
+        return wasActive
+    }
+
+    private func invalidateMonitorCheck() {
+        monitorGeneration &+= 1
+    }
+
+    private func canStartAction(_ actionName: String) -> Bool {
+        guard !blocksUserActions else {
+            let reason = tunnelBusy ? "автовосстановление ещё выполняется" : "другое действие ещё выполняется"
+            log.log("Действие «\(actionName)» не выполнено: \(reason)")
+            return false
+        }
+        return true
+    }
+
+    func startTapped() {
+        guard canStartAction("Запуск туннеля") else { return }
+        actionBusy = true
+        invalidateMonitorCheck()
+        log.beginOperation("Вы запускаете туннель")
         ensureTunnel(settings: settings) { [weak self] result in
             guard let self else { return }
-            if result.working && !result.started {
-                self.log.log("Туннель уже работает")
+            if !result.working {
+                self.log.step("ОШИБКА: \(result.errorMessage ?? "не удалось запустить туннель")")
             }
             self.actionBusy = false
         }
     }
 
     func checkTapped() {
-        log.log("Проверка туннеля")
-        TunnelManager.check(localPort: settings.localPort) { [weak self] ok, output in
-            self?.tunnelUp = ok
-            self?.log.log(ok ? "Туннель работает" : "Туннель не работает\(output.isEmpty ? "" : ": \(output)")")
+        guard canStartAction("Проверка туннеля") else { return }
+        actionBusy = true
+        invalidateMonitorCheck()
+        log.beginOperation("Вы проверяете туннель")
+        log.step("Проверяю туннель")
+        TunnelManager.check(localPort: settings.localPort) { [weak self] result in
+            guard let self else { return }
+            self.tunnelUp = result.working
+            if result.working {
+                self.log.step("Туннель работает")
+                self.autoRecoveryRetrying = false
+                self.monitorPolicy.reset()
+                if self.startMonitorIfNeeded() {
+                    self.log.step("Мониторинг запущен: проверка каждые 10 секунд")
+                }
+            } else {
+                self.log.step(Self.sentence(result.failureDescription))
+            }
+            self.actionBusy = false
         }
     }
 
     func stopTapped() {
-        guard !actionBusy else {
-            log.log("Другое действие ещё выполняется, Стоп проигнорирован")
+        guard canStartAction("Остановка туннеля") else { return }
+        actionBusy = true
+        invalidateMonitorCheck()
+        log.beginOperation("Вы останавливаете туннель")
+        let port = settings.localPort
+
+        guard TunnelManager.isTunnelProcessRunning(localPort: port) else {
+            log.step("Туннель уже не запущен")
+            tunnelUp = false
+            finishMonitoringAfterManualStop()
+            actionBusy = false
             return
         }
-        actionBusy = true
-        let port = settings.localPort
-        log.log("Стоп: проверка туннеля")
-        TunnelManager.check(localPort: port) { [weak self] ok, _ in
+
+        log.step("Останавливаю SSH-сеанс")
+        TunnelManager.stop(localPort: port) { [weak self] result in
             guard let self else { return }
-            if !ok && !TunnelManager.isTunnelProcessRunning(localPort: port) {
-                self.log.log("Туннель не запущен")
+            guard result.stopped else {
+                self.log.step("ОШИБКА: не удалось остановить SSH-сеанс")
                 self.actionBusy = false
                 return
             }
-            self.log.log("Остановка туннеля: pkill -f \"ssh -D \(port)\"")
-            TunnelManager.stop(localPort: port) {
-                self.tunnelUp = false
-                self.log.log("Туннель остановлен")
-                self.stopMonitor()
-                self.actionBusy = false
+            self.tunnelUp = false
+            if result.portListening {
+                self.log.step("SSH-сеанс остановлен, но порт \(port) всё ещё занят другим процессом")
+            } else {
+                self.log.step("Туннель остановлен")
             }
+            self.finishMonitoringAfterManualStop()
+            self.actionBusy = false
         }
     }
 
-    func chromeTapped() {
-        guard !actionBusy else {
-            log.log("Другое действие ещё выполняется, запуск Chrome проигнорирован")
-            return
-        }
-        actionBusy = true
-        if TunnelManager.isChromeRunning() {
-            log.log("Chrome уже запущен, запрос подтверждения")
-            let alert = NSAlert()
-            alert.messageText = "Chrome уже запущен"
-            alert.informativeText = "Закрыть текущий Chrome и запустить заново через туннель?"
-            alert.addButton(withTitle: "Да")
-            alert.addButton(withTitle: "Нет")
-            guard alert.runModal() == .alertFirstButtonReturn else {
-                log.log("Запуск Chrome отменён пользователем")
-                actionBusy = false
-                return
+    private func finishMonitoringAfterManualStop() {
+        if stopMonitorTimer() {
+            log.step("Мониторинг остановлен")
+            if autoRestart {
+                log.step("Автовосстановление снова заработает после запуска туннеля")
             }
-            log.log("Закрытие Chrome")
-            TunnelManager.quitChrome { [weak self] in
-                self?.launchChrome()
-            }
-        } else {
-            launchChrome()
         }
     }
 
     func telegramTapped() {
-        guard !actionBusy else {
-            log.log("Другое действие ещё выполняется, запуск Telegram проигнорирован")
-            return
-        }
-        actionBusy = true
-        let bundleId = "com.tdesktop.Telegram"
-        if TunnelManager.isAppRunning(bundleId: bundleId) {
-            log.log("Telegram уже запущен, запрос подтверждения")
-            let alert = NSAlert()
-            alert.messageText = "Telegram уже запущен"
-            alert.informativeText = "Закрыть текущий Telegram и запустить заново?"
-            alert.addButton(withTitle: "Да")
-            alert.addButton(withTitle: "Нет")
-            guard alert.runModal() == .alertFirstButtonReturn else {
-                log.log("Запуск Telegram отменён пользователем")
-                actionBusy = false
-                return
-            }
-            log.log("Закрытие Telegram")
-            TunnelManager.quitApp(processName: "Telegram", bundleId: bundleId) { [weak self] in
-                self?.launchTelegram()
-            }
-        } else {
-            launchTelegram()
+        launchAppWithConfirmation(
+            appName: "Telegram",
+            bundleId: "com.tdesktop.Telegram",
+            processName: "Telegram",
+            requiresTelegram: true
+        ) { [weak self] in
+            self?.launchTelegram()
         }
     }
 
-    private func launchTelegram() {
-        launchWithTunnel(appName: "Telegram", requiresTelegram: true) { _ in
-            self.log.log("Запуск Telegram")
-            TunnelManager.openTelegram()
-        }
-    }
-
-    func yandexTapped() {
-        guard !actionBusy else {
-            log.log("Другое действие ещё выполняется, запуск Yandex проигнорирован")
-            return
-        }
-        actionBusy = true
-        if TunnelManager.isYandexRunning() {
-            log.log("Yandex уже запущен, запрос подтверждения")
-            let alert = NSAlert()
-            alert.messageText = "Yandex уже запущен"
-            alert.informativeText = "Закрыть текущий Yandex и запустить заново через туннель?"
-            alert.addButton(withTitle: "Да")
-            alert.addButton(withTitle: "Нет")
-            guard alert.runModal() == .alertFirstButtonReturn else {
-                log.log("Запуск Yandex отменён пользователем")
-                actionBusy = false
-                return
-            }
-            log.log("Закрытие Yandex")
-            TunnelManager.quitYandex { [weak self] in
-                self?.launchYandex()
-            }
-        } else {
-            launchYandex()
-        }
-    }
-
-    private func launchYandex() {
-        launchWithTunnel(appName: "Yandex") { s in
-            self.log.log("Запуск Yandex через socks5://127.0.0.1:\(s.localPort)")
-            TunnelManager.openYandex(localPort: s.localPort)
+    func chromeTapped() {
+        launchAppWithConfirmation(
+            appName: "Chrome",
+            bundleId: "com.google.Chrome",
+            processName: "Google Chrome",
+            requiresTelegram: false
+        ) { [weak self] in
+            self?.launchChrome()
         }
     }
 
     func braveTapped() {
-        guard !actionBusy else {
-            log.log("Другое действие ещё выполняется, запуск Brave проигнорирован")
-            return
-        }
-        actionBusy = true
-        if TunnelManager.isBraveRunning() {
-            log.log("Brave уже запущен, запрос подтверждения")
-            let alert = NSAlert()
-            alert.messageText = "Brave уже запущен"
-            alert.informativeText = "Закрыть текущий Brave и запустить заново через туннель?"
-            alert.addButton(withTitle: "Да")
-            alert.addButton(withTitle: "Нет")
-            guard alert.runModal() == .alertFirstButtonReturn else {
-                log.log("Запуск Brave отменён пользователем")
-                actionBusy = false
-                return
-            }
-            log.log("Закрытие Brave")
-            TunnelManager.quitBrave { [weak self] in
-                self?.launchBrave()
-            }
-        } else {
-            launchBrave()
+        launchAppWithConfirmation(
+            appName: "Brave",
+            bundleId: "com.brave.Browser",
+            processName: "Brave Browser",
+            requiresTelegram: false
+        ) { [weak self] in
+            self?.launchBrave()
         }
     }
 
-    private func launchBrave() {
-        launchWithTunnel(appName: "Brave") { s in
-            self.log.log("Запуск Brave через socks5://127.0.0.1:\(s.localPort)")
-            TunnelManager.openBrave(localPort: s.localPort)
+    func yandexTapped() {
+        launchAppWithConfirmation(
+            appName: "Yandex",
+            bundleId: "ru.yandex.desktop.yandex-browser",
+            processName: "Yandex",
+            requiresTelegram: false
+        ) { [weak self] in
+            self?.launchYandex()
+        }
+    }
+
+    private func launchAppWithConfirmation(
+        appName: String,
+        bundleId: String,
+        processName: String,
+        requiresTelegram: Bool,
+        launch: @escaping () -> Void
+    ) {
+        guard canStartAction("Запуск \(appName)") else { return }
+        actionBusy = true
+        invalidateMonitorCheck()
+        log.beginOperation("Вы запускаете \(appName)")
+
+        if TunnelManager.isAppRunning(bundleId: bundleId) {
+            log.step("\(appName) уже запущен. Запрашиваю разрешение на перезапуск")
+            let alert = NSAlert()
+            alert.messageText = "\(appName) уже запущен"
+            alert.informativeText = requiresTelegram
+                ? "Закрыть текущий \(appName) и запустить заново?"
+                : "Закрыть текущий \(appName) и запустить заново через туннель?"
+            alert.addButton(withTitle: "Да")
+            alert.addButton(withTitle: "Нет")
+            guard alert.runModal() == .alertFirstButtonReturn else {
+                log.step("Вы отказались перезапускать \(appName). \(appName) оставлен открытым")
+                actionBusy = false
+                return
+            }
+
+            log.step("Вы подтвердили перезапуск")
+            log.step("Закрываю \(appName)")
+            TunnelManager.quitApp(processName: processName, bundleId: bundleId) { [weak self] closed in
+                guard let self else { return }
+                guard closed else {
+                    self.log.step("ОШИБКА: \(appName) не закрылся. Перезапуск через туннель отменён")
+                    self.actionBusy = false
+                    return
+                }
+                self.log.step("\(appName) закрыт")
+                launch()
+            }
+        } else {
+            launch()
         }
     }
 
     private func launchChrome() {
-        launchWithTunnel(appName: "Chrome") { s in
-            self.log.log("Запуск Chrome через socks5://127.0.0.1:\(s.localPort)")
-            TunnelManager.openChrome(localPort: s.localPort)
+        launchBrowser(named: "Chrome") { port, completion in
+            TunnelManager.openChrome(localPort: port, completion: completion)
+        }
+    }
+
+    private func launchBrave() {
+        launchBrowser(named: "Brave") { port, completion in
+            TunnelManager.openBrave(localPort: port, completion: completion)
+        }
+    }
+
+    private func launchYandex() {
+        launchBrowser(named: "Yandex") { port, completion in
+            TunnelManager.openYandex(localPort: port, completion: completion)
+        }
+    }
+
+    private func launchBrowser(
+        named appName: String,
+        open: @escaping (Int, @escaping (AppLaunchResult) -> Void) -> Void
+    ) {
+        launchWithTunnel(appName: appName) { [weak self] settings, done in
+            guard let self else {
+                done()
+                return
+            }
+            let port = settings.localPort
+            self.log.step("Запускаю \(appName) с прокси 127.0.0.1:\(port)")
+            open(port) { [weak self] result in
+                guard let self else {
+                    done()
+                    return
+                }
+                if result.success {
+                    self.log.step("\(appName) запущен с прокси 127.0.0.1:\(port)")
+                } else {
+                    self.log.step("ОШИБКА: \(result.errorMessage ?? "не удалось запустить \(appName)")")
+                }
+                done()
+            }
+        }
+    }
+
+    private func launchTelegram() {
+        launchWithTunnel(appName: "Telegram", requiresTelegram: true) { [weak self] _, done in
+            guard let self else {
+                done()
+                return
+            }
+            self.log.step("Запускаю Telegram")
+            TunnelManager.openTelegram { [weak self] result in
+                guard let self else {
+                    done()
+                    return
+                }
+                if result.success {
+                    self.log.step("Telegram запущен")
+                } else {
+                    self.log.step("ОШИБКА: \(result.errorMessage ?? "не удалось запустить Telegram")")
+                }
+                done()
+            }
         }
     }
 
     private struct TunnelSetupResult {
         let working: Bool
-        let started: Bool
-        let detail: String
+        let errorMessage: String?
     }
 
     private func ensureTunnel(settings s: Settings,
                               completion: @escaping (TunnelSetupResult) -> Void) {
-        TunnelManager.check(localPort: s.localPort) { [weak self] ok, output in
+        log.step("Проверяю туннель")
+        TunnelManager.check(localPort: s.localPort) { [weak self] check in
             guard let self else { return }
-            if ok {
+            if check.working {
                 let tunnels = TunnelManager.runningTunnels(localPort: s.localPort)
                 if let wrong = tunnels.first(where: { !$0.matches(settings: s) }) {
                     self.tunnelUp = false
-                    self.log.log("Туннель работает через \(wrong.target), переключаю на \(s.server)")
-                    self.startTunnel(settings: s, completion: completion)
+                    self.log.step("Туннель работает через \(wrong.target). Переключаюсь на \(s.server)")
+                    self.startTunnel(settings: s, logSteps: true) { setup in
+                        guard setup.working else {
+                            completion(setup)
+                            return
+                        }
+                        self.completeTunnelSetupSuccess(completion: completion)
+                    }
                 } else {
-                    self.tunnelUp = true
-                    self.ensureMonitor()
-                    completion(TunnelSetupResult(working: true, started: false, detail: output))
+                    self.completeTunnelSetupSuccess(completion: completion)
                 }
                 return
             }
+
             self.tunnelUp = false
-            let detail = output.isEmpty ? "" : ": \(output)"
-            self.log.log("Туннель не работает\(detail), запуск: ssh -D \(s.localPort) -p \(s.sshPort) \(s.server)")
-            self.startTunnel(settings: s, completion: completion)
+            self.log.step(Self.sentence(check.failureDescription))
+            self.startTunnel(settings: s, logSteps: true) { setup in
+                guard setup.working else {
+                    completion(setup)
+                    return
+                }
+                self.completeTunnelSetupSuccess(completion: completion)
+            }
         }
     }
 
-    private func startTunnel(settings s: Settings,
-                             completion: @escaping (TunnelSetupResult) -> Void) {
-        let existing = TunnelManager.runningTunnels(localPort: s.localPort)
-        if !existing.isEmpty {
-            let pids = existing.map { String($0.pid) }.joined(separator: ", ")
-            log.log("Останавливаю существующий SSH-процесс (PID \(pids))")
+    private func completeTunnelSetupSuccess(
+        completion: @escaping (TunnelSetupResult) -> Void
+    ) {
+        tunnelUp = true
+        autoRecoveryRetrying = false
+        monitorPolicy.reset()
+        log.step("Туннель работает")
+        if startMonitorIfNeeded() {
+            log.step("Мониторинг запущен: проверка каждые 10 секунд")
         }
-        TunnelManager.stop(localPort: s.localPort) { [weak self] in
+        completion(TunnelSetupResult(working: true, errorMessage: nil))
+    }
+
+    private func startTunnel(settings s: Settings, logSteps: Bool,
+                             completion: @escaping (TunnelSetupResult) -> Void) {
+        if logSteps, TunnelManager.isTunnelProcessRunning(localPort: s.localPort) {
+            log.step("Останавливаю существующий SSH-сеанс")
+        }
+
+        TunnelManager.stop(localPort: s.localPort) { [weak self] stopResult in
             guard let self else { return }
-            if TunnelManager.isPortListening(localPort: s.localPort) {
-                let detail = "порт \(s.localPort) занят другим процессом"
-                self.log.log("ОШИБКА: запуск туннеля не удался: \(detail)")
-                completion(TunnelSetupResult(working: false, started: false, detail: detail))
+            guard stopResult.stopped else {
+                completion(TunnelSetupResult(
+                    working: false,
+                    errorMessage: "не удалось остановить существующий SSH-сеанс"
+                ))
                 return
+            }
+            guard !stopResult.portListening else {
+                completion(TunnelSetupResult(
+                    working: false,
+                    errorMessage: "порт \(s.localPort) занят другим процессом"
+                ))
+                return
+            }
+
+            if logSteps {
+                self.log.step("Запускаю SSH-сеанс \(s.server):\(s.sshPort)")
             }
             TunnelManager.start(settings: s) { [weak self] started, output in
                 guard let self else { return }
                 guard started else {
-                    let detail = output.isEmpty ? "" : ": \(output)"
-                    self.log.log("ОШИБКА: запуск туннеля не удался\(detail)")
-                    completion(TunnelSetupResult(working: false, started: false, detail: output))
+                    let reason = TunnelManager.describeStartFailure(output)
+                    completion(TunnelSetupResult(
+                        working: false,
+                        errorMessage: "SSH-сеанс не запущен: \(reason)"
+                    ))
                     return
                 }
-                self.log.log("Команда запуска выполнена, проверка туннеля")
-                TunnelManager.check(localPort: s.localPort) { [weak self] working, checkOutput in
-                    guard let self else { return }
-                    self.tunnelUp = working
-                    let detail = checkOutput.isEmpty ? "" : ": \(checkOutput)"
-                    self.log.log(working ? "Туннель работает" : "Туннель не работает\(detail)")
-                    if working {
-                        self.ensureMonitor()
-                    }
+
+                if logSteps {
+                    self.log.step("SSH-сеанс запущен, проверяю туннель")
+                }
+                TunnelManager.check(localPort: s.localPort) { check in
                     completion(TunnelSetupResult(
-                        working: working,
-                        started: true,
-                        detail: working ? "" : checkOutput
+                        working: check.working,
+                        errorMessage: check.working ? nil : check.failureDescription
                     ))
                 }
             }
         }
     }
 
-    private func verifyTelegram(settings s: Settings, actionName: String,
-                                completion: @escaping (Bool) -> Void) {
-        log.log("Проверка доступности Telegram через туннель")
-        TunnelManager.checkTelegram(localPort: s.localPort) { [weak self] ok, output in
+    private func verifyTelegram(
+        settings s: Settings,
+        completion: @escaping (_ available: Bool, _ failureReason: String?) -> Void
+    ) {
+        log.step("Проверяю доступность Telegram через туннель")
+        TunnelManager.checkTelegram(localPort: s.localPort) { [weak self] ok, reason in
             guard let self else { return }
             if ok {
-                completion(true)
-                return
+                self.log.step("Telegram доступен через туннель")
+                completion(true, nil)
+            } else {
+                completion(false, "Telegram недоступен через туннель (сервер \(s.server)): \(reason)")
             }
-            let detail = output.isEmpty ? "" : ": \(output)"
-            self.log.log("ОШИБКА: Telegram недоступен через туннель (сервер \(s.server))\(detail), \(actionName) не запущен")
-            completion(false)
         }
     }
 
-    private func launchWithTunnel(appName: String, requiresTelegram: Bool = false,
-                                  launch: @escaping (Settings) -> Void) {
+    private func launchWithTunnel(
+        appName: String,
+        requiresTelegram: Bool = false,
+        launch: @escaping (_ settings: Settings, _ done: @escaping () -> Void) -> Void
+    ) {
         let s = settings
-        log.log("Проверка туннеля перед запуском \(appName)")
         ensureTunnel(settings: s) { [weak self] result in
             guard let self else { return }
             guard result.working else {
-                let detail = result.detail.isEmpty ? "" : ": \(result.detail)"
-                self.log.log("ОШИБКА: туннель не работает\(detail), \(appName) не запущен")
+                let reason = result.errorMessage ?? "туннель не работает"
+                self.log.step("ОШИБКА: \(reason). \(appName) не запущен")
                 self.actionBusy = false
                 return
             }
-            let launchApp = { [weak self] in
+
+            let startApp = { [weak self] in
                 guard let self else { return }
-                launch(s)
-                self.actionBusy = false
+                launch(s) { [weak self] in
+                    self?.actionBusy = false
+                }
             }
+
             if requiresTelegram {
-                self.verifyTelegram(settings: s, actionName: appName) { ok in
-                    if ok {
-                        launchApp()
-                    } else {
+                self.verifyTelegram(settings: s) { [weak self] available, failure in
+                    guard let self else { return }
+                    guard available else {
+                        self.log.step("ОШИБКА: \(failure ?? "Telegram недоступен через туннель"). \(appName) не запущен")
                         self.actionBusy = false
+                        return
                     }
+                    startApp()
                 }
             } else {
-                launchApp()
+                startApp()
             }
-        }
-    }
-
-    private func ensureMonitor() {
-        guard autoRestart, monitorTimer == nil else { return }
-        log.log("Автовосстановление включено, мониторинг запущен")
-        updateMonitor()
-    }
-
-    private func stopMonitor() {
-        monitorPolicy.reset()
-        guard monitorTimer != nil else { return }
-        monitorTimer?.invalidate()
-        monitorTimer = nil
-        monitorBusy = false
-        log.log("Мониторинг остановлен")
-    }
-
-    private func updateMonitor() {
-        monitorTimer?.invalidate()
-        monitorTimer = nil
-        monitorPolicy.reset()
-        guard autoRestart else { return }
-        monitorTimer = Timer.scheduledTimer(withTimeInterval: 10, repeats: true) { [weak self] _ in
-            self?.monitorTick()
         }
     }
 
     private func monitorTick() {
-        guard !monitorBusy else { return }
+        guard autoRestart, monitorTimer != nil, !monitorBusy, !blocksUserActions else { return }
         monitorBusy = true
         let s = settings
-        TunnelManager.check(localPort: s.localPort) { [weak self] ok, output in
+        let generation = monitorGeneration
+
+        TunnelManager.check(localPort: s.localPort) { [weak self] result in
             guard let self else { return }
-            if ok {
+            guard self.monitorGeneration == generation else {
+                self.monitorBusy = false
+                return
+            }
+            guard self.autoRestart, self.monitorTimer != nil, !self.blocksUserActions else {
+                self.monitorBusy = false
+                return
+            }
+
+            if result.working {
+                if self.monitorPolicy.consecutiveFailures > 0 || self.autoRecoveryRetrying {
+                    self.log.log("Туннель снова отвечает")
+                }
+                self.autoRecoveryRetrying = false
                 _ = self.monitorPolicy.restartNeeded(checkPassed: true, processRunning: true)
                 self.tunnelUp = true
                 self.monitorBusy = false
                 return
             }
+
             self.tunnelUp = false
-            let processRunning = TunnelManager.isTunnelProcessRunning(localPort: s.localPort)
-            let restartNeeded = self.monitorPolicy.restartNeeded(checkPassed: false, processRunning: processRunning)
-            let detail = output.isEmpty ? "" : ": \(output)"
+            let previousFailures = self.monitorPolicy.consecutiveFailures
+            let restartNeeded = self.monitorPolicy.restartNeeded(
+                checkPassed: false,
+                processRunning: result.processRunning
+            )
             guard restartNeeded else {
-                self.log.log("Автовосстановление: проверка не прошла (\(self.monitorPolicy.consecutiveFailures)/3), перезапуск отложен\(detail)")
+                if previousFailures == 0 {
+                    self.log.log("\(Self.sentence(result.failureDescription)). Проверка 1 из 3 — продолжаю наблюдать")
+                }
                 self.monitorBusy = false
                 return
             }
-            self.log.log(processRunning
-                ? "Автовосстановление: 3 проверки подряд не прошли, перезапуск\(detail)"
-                : "Автовосстановление: SSH-процесс не запущен, перезапуск\(detail)")
-            TunnelManager.stop(localPort: s.localPort) {
-                TunnelManager.start(settings: s) { started, output in
-                    guard self.autoRestart, self.monitorTimer != nil else {
-                        TunnelManager.stop(localPort: s.localPort) {
-                            self.monitorBusy = false
-                        }
-                        return
-                    }
-                    guard started else {
-                        self.log.log("ОШИБКА: автовосстановление: запуск не удался\(output.isEmpty ? "" : ": \(output)")")
-                        self.failMonitor()
-                        return
-                    }
-                    TunnelManager.check(localPort: s.localPort) { ok2, output2 in
-                        guard self.monitorTimer != nil else {
-                            TunnelManager.stop(localPort: s.localPort) {
-                                self.monitorBusy = false
-                            }
-                            return
-                        }
-                        if ok2 {
-                            self.tunnelUp = true
-                            self.log.log("Автовосстановление: туннель восстановлен")
-                            self.monitorBusy = false
-                            self.updateMonitor()
-                        } else {
-                            self.log.log("ОШИБКА: автовосстановление: туннель не работает после перезапуска\(output2.isEmpty ? "" : ": \(output2)")")
-                            self.failMonitor()
-                        }
-                    }
-                }
-            }
+
+            self.beginAutoRecovery(
+                result: result,
+                previousFailures: previousFailures,
+                generation: generation,
+                settings: s
+            )
         }
     }
 
-    private func failMonitor() {
-        log.log("Автовосстановление: попытка не удалась, повтор через 10 с")
-        monitorBusy = false
-        updateMonitor()
+    private func beginAutoRecovery(
+        result: TunnelCheckResult,
+        previousFailures: Int,
+        generation: Int,
+        settings s: Settings
+    ) {
+        let retrying = autoRecoveryRetrying
+        if !retrying {
+            let reason: String
+            if result.processRunning, previousFailures > 0 {
+                reason = "Три проверки подряд не прошли. \(Self.sentence(result.failureDescription))"
+            } else {
+                reason = Self.sentence(result.failureDescription)
+            }
+            log.beginOperation("Автовосстановление: перезапуск туннеля")
+            log.step(reason)
+        }
+
+        tunnelBusy = true
+        startTunnel(settings: s, logSteps: !retrying) { [weak self] setup in
+            guard let self else { return }
+            guard self.monitorGeneration == generation,
+                  self.autoRestart,
+                  self.monitorTimer != nil else {
+                self.tunnelBusy = false
+                self.monitorBusy = false
+                return
+            }
+
+            if setup.working {
+                self.tunnelUp = true
+                if retrying {
+                    self.log.log("Автовосстановление: туннель восстановлен")
+                } else {
+                    self.log.step("Туннель восстановлен")
+                }
+                self.autoRecoveryRetrying = false
+            } else {
+                self.tunnelUp = false
+                let error = setup.errorMessage ?? "туннель не работает"
+                if retrying {
+                    self.log.log("ОШИБКА: автовосстановление: \(error). Повторю попытку автоматически")
+                } else {
+                    self.log.step("ОШИБКА: \(error). Повторю попытку автоматически")
+                }
+                self.autoRecoveryRetrying = true
+            }
+
+            self.tunnelBusy = false
+            self.monitorBusy = false
+            self.restartMonitorTimerAfterAttempt()
+        }
     }
 
     func opencodeTelegramTapped() {
-        guard !otBusy else {
-            log.log("Opencode Telegram: действие уже выполняется, нажатие проигнорировано")
-            return
-        }
+        guard canStartAction("Opencode Telegram") else { return }
         otBusy = true
+        invalidateMonitorCheck()
+
         if otRunning {
-            log.log("Opencode Telegram: остановка")
-            OpencodeTelegramManager.shared.stop(log: { [weak self] line in
-                self?.log.log(line)
-            }) { [weak self] in
-                guard let self else { return }
-                self.otRunning = false
-                self.otBusy = false
-                self.log.log("Opencode Telegram: остановлен")
-            }
+            log.beginOperation("Вы останавливаете Opencode Telegram")
+            OpencodeTelegramManager.shared.stop(
+                log: { [weak self] line in
+                    self?.log.step(line)
+                },
+                completion: { [weak self] in
+                    guard let self else { return }
+                    self.otRunning = false
+                    self.log.step("Opencode Telegram остановлен")
+                    self.otBusy = false
+                }
+            )
         } else {
+            log.beginOperation("Вы запускаете Opencode Telegram")
             ensureTunnelForOpencodeTelegram()
         }
     }
 
     private func ensureTunnelForOpencodeTelegram() {
         let s = settings
-        log.log("Opencode Telegram: проверка туннеля")
         ensureTunnel(settings: s) { [weak self] result in
             guard let self else { return }
             guard result.working else {
-                let detail = result.detail.isEmpty ? "" : ": \(result.detail)"
-                self.log.log("ОШИБКА: туннель не работает\(detail), Opencode Telegram не запущен")
+                let error = result.errorMessage ?? "туннель не работает"
+                self.log.step("ОШИБКА: \(error). Opencode Telegram не запущен")
                 self.otBusy = false
                 return
             }
-            self.verifyTelegram(settings: s, actionName: "Opencode Telegram") { ok in
-                if ok {
-                    self.startOtServices()
-                } else {
+            self.verifyTelegram(settings: s) { [weak self] available, failure in
+                guard let self else { return }
+                guard available else {
+                    self.log.step("ОШИБКА: \(failure ?? "Telegram недоступен через туннель"). Opencode Telegram не запущен")
                     self.otBusy = false
+                    return
                 }
+                self.startOtServices()
             }
         }
     }
 
     private func startOtServices() {
-        OpencodeTelegramManager.shared.start(log: { [weak self] line in
-            self?.log.log(line)
-        }) { [weak self] ok in
-            guard let self else { return }
-            self.otRunning = ok
-            self.otBusy = false
-            self.log.log(ok ? "Opencode Telegram: работает" : "ОШИБКА: Opencode Telegram не запущен")
-        }
+        OpencodeTelegramManager.shared.start(
+            log: { [weak self] line in
+                self?.log.step(line)
+            },
+            completion: { [weak self] ok, failure in
+                guard let self else { return }
+                self.otRunning = ok
+                self.otBusy = false
+                if ok {
+                    self.log.step("Opencode Telegram работает")
+                } else {
+                    self.log.step("ОШИБКА: \(failure ?? "не удалось запустить Opencode Telegram"). Opencode Telegram не запущен")
+                }
+            }
+        )
     }
 
     func refreshOtStatus() {
         OpencodeTelegramManager.shared.probeAsync { [weak self] status in
-            self?.otRunning = status.running
+            guard let self else { return }
+            if !self.otBusy {
+                self.otRunning = status.running
+            }
         }
     }
 
     func shutdown() {
         monitorTimer?.invalidate()
+        monitorTimer = nil
+        monitorBusy = false
+        monitorPolicy.reset()
         OpencodeTelegramManager.shared.shutdownSync()
         let port = settings.localPort
         if TunnelManager.isTunnelProcessRunning(localPort: port) {
             TunnelManager.stopSync(localPort: port)
         }
+    }
+
+    private static func sentence(_ text: String) -> String {
+        guard let first = text.first else { return text }
+        return first.uppercased() + String(text.dropFirst())
     }
 }
 
